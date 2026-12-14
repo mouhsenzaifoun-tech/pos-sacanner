@@ -1,0 +1,85 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>USB Scanner</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#000;color:#fff;font:16px system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh}
+#top{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#111}
+#dot{width:12px;height:12px;border-radius:50%;background:#e33}#dot.ok{background:#2c2}
+#st{flex:1;font-size:14px;opacity:.85}
+button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 12px;font-size:15px}button.on{background:#07c}
+#v{position:relative;flex:1;min-height:0}video{width:100%;height:100%;object-fit:cover}
+#box{position:absolute;inset:30% 8%;border:3px solid #fff8;border-radius:12px}#box.hit{border-color:#2f2}
+#hist{max-height:22%;overflow:auto;background:#111;padding:6px 12px;font:13px ui-monospace,monospace}
+#hist div{padding:2px 0;border-bottom:1px solid #222}
+</style></head><body>
+<div id="top"><span id="dot"></span><span id="st">starting…</span>
+<button id="tb" hidden>Torch</button><button id="cb">Flip</button><button id="pb">Pause</button></div>
+<div id="v"><video id="vid" playsinline muted></video><div id="box"></div></div>
+<div id="hist"></div>
+<script src="zxing.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),st=t=>$('st').textContent=t;
+let ws,queue=[],pending=new Map(),track,stream,paused=false,torch=false,camIdx=0,cams=[],lastCode='',lastT=0,busy=false;
+const COOLDOWN=1500;
+
+function connect(){
+  const w=new WebSocket(`ws://${location.host}/?role=scanner`);ws=w;let dead=false,hb,lastPong=Date.now();
+  const drop=()=>{if(dead)return;dead=true;clearInterval(hb);$('dot').className='';st('PC disconnected – retrying (scans are queued)');try{w.close()}catch{}setTimeout(connect,1000)};
+  w.onopen=()=>{lastPong=Date.now();$('dot').className='ok';st('Connected to PC – tap screen once for beep');pending.forEach(m=>w.send(JSON.stringify(m)));queue.splice(0).forEach(send);
+    hb=setInterval(()=>{if(Date.now()-lastPong>6000)return drop();try{w.send('{"type":"ping"}')}catch{drop()}},2000)};
+  w.onclose=drop;w.onerror=drop;
+  w.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}if(m.type==='ack')pending.delete(m.id);else if(m.type==='pong')lastPong=Date.now()};
+}
+function send(m){ if(ws&&ws.readyState===1){pending.set(m.id,m);ws.send(JSON.stringify(m))} else if(queue.length<200)queue.push(m) }
+
+function onCode(code,format){
+  const now=Date.now(); if(!code||(code===lastCode&&now-lastT<COOLDOWN)) return;
+  lastCode=code;lastT=now;
+  send({type:'scan',id:now+Math.random().toString(36).slice(2,6),code,format});
+  navigator.vibrate&&navigator.vibrate(60);beep();
+  $('box').classList.add('hit');setTimeout(()=>$('box').classList.remove('hit'),300);
+  const d=document.createElement('div');d.textContent=`${new Date().toLocaleTimeString()}  ${code}`;$('hist').prepend(d);
+  while($('hist').children.length>50)$('hist').lastChild.remove();
+}
+let ac;function beep(){try{ac=ac||new AudioContext();const o=ac.createOscillator();o.frequency.value=1200;o.connect(ac.destination);o.start();o.stop(ac.currentTime+.08)}catch{}}
+
+document.addEventListener('click',()=>{try{ac=ac||new AudioContext();ac.resume()}catch{}navigator.vibrate&&navigator.vibrate(1)},{once:true});
+async function startCam(){
+  if(!navigator.mediaDevices?.getUserMedia){st('Camera blocked: page must be http://localhost (use adb reverse) or HTTPS');return}
+  stream&&stream.getTracks().forEach(t=>t.stop());
+  try{
+    if(!cams.length){const t=await navigator.mediaDevices.getUserMedia({video:true});t.getTracks().forEach(x=>x.stop());
+      cams=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+      const back=cams.findIndex(c=>/back|rear|environment/i.test(c.label));if(back>=0)camIdx=back}
+    stream=await navigator.mediaDevices.getUserMedia({video:{deviceId:cams[camIdx]?{exact:cams[camIdx].deviceId}:undefined,
+      width:{ideal:1920},height:{ideal:1080},focusMode:'continuous'},audio:false});
+  }catch(e){st('Camera error: '+e.name+' (grant permission in Chrome site settings)');return}
+  $('vid').srcObject=stream;await $('vid').play();
+  track=stream.getVideoTracks()[0];const caps=track.getCapabilities?.()||{};
+  $('tb').hidden=!caps.torch;torch=false;$('tb').classList.remove('on');
+  try{caps.focusMode?.includes('continuous')&&await track.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch{}
+}
+
+const hasBD='BarcodeDetector' in window;let bd,zx,cv,cx;
+async function initDetector(){
+  if(hasBD){const f=await BarcodeDetector.getSupportedFormats();bd=new BarcodeDetector({formats:f.filter(x=>x!=='unknown')})}
+  else{const h=new Map();h.set(ZXing.DecodeHintType.TRY_HARDER,true);zx=new ZXing.MultiFormatReader();zx.setHints(h);cv=document.createElement('canvas');cx=cv.getContext('2d',{willReadFrequently:true})}
+}
+async function tick(){
+  if(!paused&&!busy&&$('vid').readyState>=2){busy=true;
+    try{
+      if(bd){const r=await bd.detect($('vid'));if(r[0])onCode(r[0].rawValue,r[0].format)}
+      else{const v=$('vid');const k=Math.min(1,1280/v.videoWidth);cv.width=v.videoWidth*k;cv.height=v.videoHeight*k;cx.drawImage(v,0,0,cv.width,cv.height);
+        try{const r=zx.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(cv))));
+          onCode(r.getText(),ZXing.BarcodeFormat[r.getBarcodeFormat()])}catch{}}
+    }catch{}
+    busy=false}
+  setTimeout(tick,hasBD?60:150);
+}
+$('tb').onclick=async()=>{torch=!torch;try{await track.applyConstraints({advanced:[{torch}]});$('tb').classList.toggle('on',torch)}catch{}};
+$('cb').onclick=()=>{camIdx=(camIdx+1)%Math.max(cams.length,1);startCam()};
+$('pb').onclick=()=>{paused=!paused;$('pb').classList.toggle('on',paused);$('pb').textContent=paused?'Resume':'Pause'};
+async function wake(){try{await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){wake();startCam()}});
+(async()=>{connect();wake();await initDetector();await startCam();tick()})();
+</script></body></html>

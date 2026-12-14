@@ -1,0 +1,17 @@
+{
+  "name": "usb-phone-scanner",
+  "version": "1.1.0",
+  "description": "Use an Android phone as a barcode scanner over USB-C (adb reverse): keyboard-wedge or WebSocket output",
+  "license": "MIT",
+  "main": "server.js",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "usb": "node scripts/usb.js",
+    "check": "adb devices",
+    "test": "node --test",
+    "vendor": "node -e \"require('fs').copyFileSync('node_modules/@zxing/library/umd/index.min.js','public/zxing.min.js')\""
+  },
+  "dependencies": { "ws": "^8.18.0" },
+  "devDependencies": { "@zxing/library": "^0.21.3" }
+}
